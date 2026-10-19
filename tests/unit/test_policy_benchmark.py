@@ -4,10 +4,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pandas as pd
-import pytest
-
 import pathforge.policy.benchmarking as benchmark_mod
 import pathforge.policy.utils as policy_utils
+import pytest
 from pathforge.config.config import Config
 from pathforge.core.experiments.combinations import ComboConfig
 from pathforge.core.models.mil_base import MILModelBase
@@ -333,11 +332,14 @@ def test_experiment_benchmark_writes_tutorial_summary(
     assert summary.loc[0, "objective_value"] == pytest.approx(0.25)
 
 
+@pytest.mark.parametrize("report_error", [False, True])
 def test_experiment_benchmark_records_skipped_combo_and_continues(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    report_error: bool,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A skipped retrieval combo must not abort the remaining grid."""
+    """Skipped combos and report failures must not abort completed retrieval."""
     annotation_path = tmp_path / "annotations.csv"
     annotation_path.write_text("dataset,slide,category\nS1,S1,tumor\n", encoding="utf-8")
     config = Config.model_validate(
@@ -437,6 +439,8 @@ def test_experiment_benchmark_records_skipped_combo_and_continues(
     monkeypatch.setattr(policy, "_validate_dataset_uses", lambda **kwargs: None)
 
     def write_only_summary() -> None:
+        if report_error:
+            raise pd.errors.EmptyDataError("Concurrent summary overwrite")
         write_experiment_summary_csv(
             policy._summary_rows,
             output_path=policy._summary_output_path,
@@ -447,9 +451,12 @@ def test_experiment_benchmark_records_skipped_combo_and_continues(
     monkeypatch.setattr(policy, "_save_report", write_only_summary)
 
     result = policy.execute()
-    summary = pd.read_csv(tmp_path / "retrieval_skip_grid" / "benchmark_results.csv")
-
     assert result == {"status": "benchmark_done", "num_runs": 2}
+    if report_error:
+        assert len(routing_task.calls) == 2
+        assert "per-combination results remain saved" in caplog.text
+        return
+    summary = pd.read_csv(tmp_path / "retrieval_skip_grid" / "benchmark_results.csv")
     assert [combo.retrieval_representation for combo in routing_task.calls] == [
         "slide_features",
         "yottixel-features",

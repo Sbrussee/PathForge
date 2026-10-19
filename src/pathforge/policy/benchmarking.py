@@ -8,35 +8,35 @@ from typing import Any
 
 import pandas as pd
 
-from pathforge.core.tasks.registry import build_task
-from pathforge.core.tasks.registry import import_task_modules
-from pathforge.config.config import Config
-from pathforge.config.config import DatasetEntry
-from pathforge.core.datasets.factory import build_bag_dataset
-from pathforge.core.datasets.factory import build_bag_datasets
-from pathforge.core.datasets.factory import build_wsi_dataset
+from pathforge.config.config import Config, DatasetEntry
+from pathforge.core.datasets.factory import (
+    build_bag_dataset,
+    build_bag_datasets,
+    build_wsi_dataset,
+)
 from pathforge.core.datasets.utils import group_datasets_by_use
 from pathforge.core.datasets.wsi_dataset import WSIDataset
 from pathforge.core.experiments.base import Experiment
+from pathforge.core.experiments.combinations import ComboConfig, build_combinations
 from pathforge.core.experiments.combo_ids import build_bag_id
-from pathforge.core.experiments.combinations import ComboConfig
-from pathforge.core.experiments.combinations import build_combinations
 from pathforge.core.features.utils import find_slides_with_missing_features
+from pathforge.core.tasks.registry import build_task, import_task_modules
 from pathforge.policy.base import PolicyBase
 from pathforge.policy.feature_extraction import FeatureExtractionPolicy
-from pathforge.policy.utils import apply_search_params
-from pathforge.policy.utils import active_bag_combo
-from pathforge.policy.utils import benchmark_search_space
-from pathforge.policy.utils import build_mil_model_for_config
-from pathforge.policy.utils import collect_run_summary_row
-from pathforge.policy.utils import experiment_output_root
-from pathforge.policy.utils import infer_model_dimensions
-from pathforge.policy.utils import metric_should_minimize
-from pathforge.policy.utils import save_benchmark_visualizations
-from pathforge.policy.utils import write_experiment_summary_csv
+from pathforge.policy.utils import (
+    active_bag_combo,
+    apply_search_params,
+    benchmark_search_space,
+    build_mil_model_for_config,
+    collect_run_summary_row,
+    experiment_output_root,
+    infer_model_dimensions,
+    metric_should_minimize,
+    save_benchmark_visualizations,
+    write_experiment_summary_csv,
+)
 from pathforge.training.base import TrainerBase
-from pathforge.utils.registries import LOSSES
-from pathforge.utils.registries import TRAINERS
+from pathforge.utils.registries import LOSSES, TRAINERS
 
 logger = logging.getLogger(__name__)
 
@@ -200,7 +200,17 @@ class BenchmarkingPolicy(PolicyBase):
         self._summary_output_path = (
             Path(self.experiment.project_root) / "benchmark_results.csv"
         )
-        self._save_report()
+        try:
+            self._save_report()
+        except Exception:
+            if self.task_name != "slide_retrieval":
+                raise
+            # Retrieval results have already been persisted per combination.
+            logger.warning(
+                "[Benchmark] Could not write retrieval summary report; "
+                "per-combination results remain saved.",
+                exc_info=True,
+            )
         logger.info("[Benchmark] Benchmarking complete. Total runs: %d", num_runs)
         return {"status": "benchmark_done", "num_runs": num_runs}
 
