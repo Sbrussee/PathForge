@@ -11,7 +11,9 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import torch
+from numpy.core.multiarray import scalar as numpy_scalar
 
 from pathforge.slide_retrieval.search_strategies.strategies.sish.sish_vqvae import (
     LargeVectorQuantizedVAE_Encode,
@@ -152,7 +154,18 @@ def load_sish_codebook(*, config: Any) -> dict[int, int]:
     """
     path = require_sish_asset_path(config=config, asset="codebook_semantic")
     try:
-        return validate_sish_codebook(torch.load(path, map_location="cpu"))
+        # The upstream semantic mapping stores NumPy int64 scalars. Keep the
+        # restricted loader, allowing only their constructor and dtype locally.
+        with torch.serialization.safe_globals(
+            [
+                (numpy_scalar, "numpy.core.multiarray.scalar"),
+                numpy_scalar,
+                np.dtype,
+                type(np.dtype("int64")),
+            ]
+        ):
+            codebook = torch.load(path, map_location="cpu", weights_only=True)
+        return validate_sish_codebook(codebook)
     except Exception as exc:
         raise ValueError(
             f"Could not load a compatible SISH codebook from {path}."
@@ -174,7 +187,7 @@ def load_sish_vqvae_encoder(*, config: Any, device: torch.device) -> torch.nn.Mo
     """
     path = require_sish_asset_path(config=config, asset="vqvae_checkpoint")
     try:
-        checkpoint = torch.load(path, map_location="cpu")
+        checkpoint = torch.load(path, map_location="cpu", weights_only=True)
         if not isinstance(checkpoint, Mapping) or not isinstance(
             checkpoint.get("model"), Mapping
         ):

@@ -1,6 +1,12 @@
 from __future__ import annotations
 
+import logging
+from collections import deque
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 
 import numpy as np
@@ -25,6 +31,8 @@ from pathforge.slide_retrieval.search_strategies.strategies.sish.sish_crops impo
     read_canonical_sish_crop,
     sish_descriptor_contract,
 )
+
+logger = logging.getLogger(__name__)
 
 SISH_VQVAE_DESCRIPTOR_NAME = "sish_vqvae_latent"
 
@@ -167,6 +175,16 @@ def load_or_create_slide_patch_sish_vqvae_latent(
         model=model,
         batch_size=batch_size,
         annotation_row=annotation_row,
+        prefetch_batches=int(
+            _get_config_value(
+                config,
+                [
+                    ("experiment", "sish", "vqvae_prefetch_batches"),
+                    ("sish", "vqvae_prefetch_batches"),
+                ],
+                default=0,
+            )
+        ),
     )
     with atomic_slide_artifact_write(retrieval_artifact_path) as retrieval_artifact:
         descriptors_io.write_descriptor(
@@ -229,7 +247,12 @@ def _create_slide_patch_sish_vqvae_latent(
     model: torch.nn.Module,
     batch_size: int,
     annotation_row: dict[str, Any] | None = None,
+    prefetch_batches: int = 0,
 ) -> np.ndarray:
+    if batch_size < 1 or prefetch_batches < 0:
+        raise ValueError(
+            "batch_size must be positive and prefetch_batches nonnegative."
+        )
     coords = np.asarray(
         tiles_io.read_coords(slide_artifact, bag_id=bag_id), dtype=np.int32
     )
@@ -241,38 +264,54 @@ def _create_slide_patch_sish_vqvae_latent(
         artifact_path=slide_artifact.path,
     )
     slide_processor.load_wsi(slide_wsi)
+    latent_rows: list[np.ndarray] = []
+    wait_seconds = encode_seconds = 0.0
+    started = perf_counter()
+    device = next(model.parameters(), torch.empty(0)).device
+    logger.info(
+        "VAE execution: device=%s batch_size=%d prefetch_batches=%d rows=%d bag_id=%s",
+        device,
+        batch_size,
+        prefetch_batches,
+        expected_rows,
+        bag_id,
+    )
     try:
-        latent_rows: list[np.ndarray] = []
-        batch_tensors: list[torch.Tensor] = []
-        for row in coords:
-            x0, y0 = [int(value) for value in row[:2]]
-            patch = read_canonical_sish_crop(
+        # Closing the iterator joins the reader before the slide handle is closed,
+        # including when inference or image decoding raises an exception.
+        with closing(
+            _iter_sish_crop_batches(
+                coords=coords,
+                tiling_spec=tiling_spec,
                 slide_processor=slide_processor,
-                wsi=slide_wsi,
-                x_level0=x0,
-                y_level0=y0,
-                source_tile_px=int(tiling_spec["tile_px"]),
-                source_tile_mpp=float(tiling_spec["tile_mpp"]),
+                slide_wsi=slide_wsi,
+                batch_size=batch_size,
+                prefetch_batches=prefetch_batches,
             )
-            patch_array = np.asarray(patch, dtype=np.uint8)
-            if patch_array.ndim != 3 or patch_array.shape[2] != 3:
-                raise ValueError(
-                    "Patch RGB reads must have shape (H,W,3). "
-                    f"Got {patch_array.shape} for slide '{slide_id}'."
-                )
-
-            tensor = torch.from_numpy(patch_array).permute(2, 0, 1).float() / 255.0
-            tensor = (2.0 * tensor) - 1.0
-            batch_tensors.append(tensor)
-
-            if len(batch_tensors) >= batch_size:
+        ) as batches:
+            while True:
+                waiting = perf_counter()
+                try:
+                    batch_tensors = next(batches)
+                except StopIteration:
+                    break
+                wait_seconds += perf_counter() - waiting
+                encoding = perf_counter()
                 latent_rows.extend(_encode_latent_batch(batch_tensors, model))
-                batch_tensors = []
-
-        if batch_tensors:
-            latent_rows.extend(_encode_latent_batch(batch_tensors, model))
+                # _encode_latent_batch copies results to CPU, synchronizing CUDA.
+                encode_seconds += perf_counter() - encoding
     finally:
         slide_processor.close_wsi(slide_wsi)
+    logger.info(
+        "VAE timings: bag_id=%s rows=%d elapsed_s=%.3f batch_wait_s=%.3f "
+        "encode_and_transfer_s=%.3f rows_per_s=%.3f",
+        bag_id,
+        expected_rows,
+        perf_counter() - started,
+        wait_seconds,
+        encode_seconds,
+        expected_rows / max(perf_counter() - started, 1e-9),
+    )
 
     if len(latent_rows) != expected_rows:
         raise RuntimeError(
@@ -287,6 +326,81 @@ def _create_slide_patch_sish_vqvae_latent(
             f"Got {descriptor_matrix.shape}."
         )
     return descriptor_matrix
+
+
+def _iter_sish_crop_batches(
+    *,
+    coords: np.ndarray,
+    tiling_spec: dict[str, Any],
+    slide_processor: Any,
+    slide_wsi: WSI,
+    batch_size: int,
+    prefetch_batches: int,
+) -> Iterator[list[torch.Tensor]]:
+    """Yield ordered batches of normalized CHW crops, optionally read ahead.
+
+    Inputs are source coordinates (N, >=2), source geometry, an open slide,
+    and positive batch size. Zero prefetch keeps synchronous reads. A positive
+    depth bounds outstanding batches and uses one reader, so the slide handle
+    is never accessed concurrently. Each tensor has shape (3, 1024, 1024).
+
+    Example:
+        ``batches = _iter_sish_crop_batches(..., batch_size=8, prefetch_batches=2)``.
+    """
+    if batch_size < 1 or prefetch_batches < 0:
+        raise ValueError(
+            "batch_size must be positive and prefetch_batches nonnegative."
+        )
+
+    def prepare(rows: np.ndarray) -> list[torch.Tensor]:
+        """Normalize ordered source rows to float32 crop tensors in [-1, 1]."""
+        tensors = []
+        for row in rows:
+            patch = read_canonical_sish_crop(
+                slide_processor=slide_processor,
+                wsi=slide_wsi,
+                x_level0=int(row[0]),
+                y_level0=int(row[1]),
+                source_tile_px=int(tiling_spec["tile_px"]),
+                source_tile_mpp=float(tiling_spec["tile_mpp"]),
+            )
+            patch_array = np.asarray(patch, dtype=np.uint8)
+            if patch_array.ndim != 3 or patch_array.shape[2] != 3:
+                raise ValueError(
+                    f"Patch RGB reads must have shape (H,W,3). Got {patch_array.shape}."
+                )
+            tensor = torch.from_numpy(patch_array).permute(2, 0, 1).float() / 255.0
+            tensors.append((2.0 * tensor) - 1.0)
+        return tensors
+
+    chunks = (
+        coords[start : start + batch_size]
+        for start in range(0, len(coords), batch_size)
+    )
+    if prefetch_batches == 0:
+        for rows in chunks:
+            yield prepare(rows)
+        return
+
+    # Futures are consumed in coordinate order. Only this single reader touches
+    # the slide; the caller performs inference concurrently on the main thread.
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="vae-crops") as reader:
+        pending = deque()
+        try:
+            for _ in range(prefetch_batches):
+                rows = next(chunks, None)
+                if rows is None:
+                    break
+                pending.append(reader.submit(prepare, rows))
+            while pending:
+                batch = pending.popleft().result()
+                rows = next(chunks, None)
+                if rows is not None:
+                    pending.append(reader.submit(prepare, rows))
+                yield batch
+        finally:
+            for future in pending:
+                future.cancel()
 
 
 def _encode_latent_batch(

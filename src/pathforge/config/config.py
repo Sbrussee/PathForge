@@ -89,6 +89,13 @@ MONITOR_FALLBACK_NAMES = {"val_loss", "train_loss", "loss"}
 # ---------------------------------------------------------------------------
 
 
+class SISHVQVAERuntimeConfig(BaseModel):
+    """Bounded crop preparation controls for SISH descriptor inference."""
+
+    vqvae_batch_size: int = Field(8, ge=1)
+    vqvae_prefetch_batches: int = Field(0, ge=0)
+
+
 class ExperimentConfig(BaseModel):
     """Universal experiment settings."""
 
@@ -97,6 +104,7 @@ class ExperimentConfig(BaseModel):
     project_root: str | None = None
 
     num_workers: int = Field(0, ge=0)
+    sish: SISHVQVAERuntimeConfig | None = None
 
     # Task + Mode
     task: Optional[TaskType] = None

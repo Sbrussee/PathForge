@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from pathforge.slide_retrieval.search_strategies.strategies.sish import sish_assets
@@ -116,6 +117,26 @@ def test_sish_codebook_loader_explains_an_incompatible_codebook(
 
     with pytest.raises(ValueError, match="compatible SISH codebook"):
         load_sish_codebook(config=config)
+
+
+@pytest.mark.parametrize("numpy_values", [False, True])
+def test_sish_codebook_loader_reads_serialized_integer_mappings(
+    tmp_path, numpy_values
+) -> None:
+    config = SimpleNamespace(slide_retrieval=SimpleNamespace(weights_dir=tmp_path))
+    integer = np.int64 if numpy_values else int
+    sish_assets.torch.save(
+        {integer(code): integer(127 - code) for code in range(128)},
+        tmp_path / SISH_CODEBOOK_FILENAME,
+        _use_new_zipfile_serialization=False,
+    )
+    allowed_before = sish_assets.torch.serialization.get_safe_globals()
+
+    loaded = load_sish_codebook(config=config)
+
+    assert loaded == {code: 127 - code for code in range(128)}
+    assert all(type(value) is int for value in loaded.values())
+    assert sish_assets.torch.serialization.get_safe_globals() == allowed_before
 
 
 class _FakeVQVAE:
